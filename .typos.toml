@@ -1,0 +1,7 @@
+[files]
+extend-exclude = ["target"]
+
+[default]
+# `goup` is the example binary name (a play on `go up`), not a typo.
+# `lits_section` is the intentional abbreviation for literal-section rendering.
+extend-ignore-identifiers-re = ["(?i)goup", "(?i)lits"]

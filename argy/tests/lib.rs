@@ -2218,7 +2218,7 @@ mod fuchsia_commandline_tools_rubric {
     //
     // - If followed by the name of a subcommand it should forward to the
     //   `--help` of said subcommand, otherwise it will fall back to the
-    //   help of the righmost command / subcommand.
+    //   help of the rightmost command / subcommand.
     //
     // - `--help` will always consider itself the only meaningful argument to
     //   the rightmost command / subcommand, and any following arguments will

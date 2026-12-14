@@ -55,7 +55,7 @@ fn test_short_alias_redaction() {
     // Since it's a switch, it might be kept or redacted depending on impl, but we check matching.
     // Redaction usually returns the args with values redacted. For switch there are no values.
     // We mainly want to ensure it doesn't error with "no subcommand matched".
-    assert!(!redacted.is_empty());
+    assert_ne!(redacted.len(), 0);
 }
 
 #[test]

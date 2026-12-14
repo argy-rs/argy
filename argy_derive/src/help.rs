@@ -362,12 +362,8 @@ Add a doc comment or an `#[argy(description = \"...\")]` attribute."
 fn positional_description(out: &mut String, field: &StructField<'_>, description_indent: usize) {
     let field_name = field.positional_arg_name();
 
-    let description = field
-        .attrs
-        .description
-        .as_ref()
-        .map(|d| d.content.value().trim().to_owned())
-        .unwrap_or_default();
+    let description =
+        field.attrs.description.as_ref().map_or_default(|d| d.content.value().trim().to_owned());
     positional_description_format(out, &field_name, &description, description_indent);
 }
 

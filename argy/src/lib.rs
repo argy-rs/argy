@@ -1459,11 +1459,13 @@ impl ParseStructOptions<'_, '_> {
     /// been matched. Arguments after a `--` terminator are left untouched.
     fn filter_global_options<'s>(&mut self, args: &[&'s str]) -> Result<Vec<&'s str>, EarlyExit> {
         let mut filtered = Vec::with_capacity(args.len());
-        let mut idx = 0;
-        while idx < args.len() {
-            let arg = args[idx];
+        // Cursor over the unconsumed suffix. Each iteration drops at least the
+        // current argument from `rest`, so the loop is bounded by
+        // `args.len()` iterations and always terminates.
+        let mut rest = args;
+        while let Some((&arg, tail)) = rest.split_first() {
             if arg == "--" {
-                filtered.extend_from_slice(&args[idx..]);
+                filtered.extend_from_slice(rest);
                 break;
             }
             // A `global` option may appear in its exact form (`--name` or `-n`) or with
@@ -1474,19 +1476,15 @@ impl ParseStructOptions<'_, '_> {
                 _ => arg,
             };
             if self.global_options.contains(&global_base) {
-                // `parse` expects the arguments *after* the flag itself.
-                let mut remaining = &args[idx + 1..];
-                let rem_before = remaining.len();
+                // `parse` expects the arguments *after* the flag itself and
+                // advances `remaining` past any value it consumes.
+                let mut remaining = tail;
                 self.parse(arg, &mut remaining)
                     .map_err(|s| EarlyExit { output: s, status: Err(()) })?;
-                let consumed = rem_before - remaining.len();
-                // A switch/flag does not advance `remaining`, so it consumes
-                // just the already-indexed flag. A value option additionally
-                // consumes its value.
-                idx += 1 + consumed;
+                rest = remaining;
             } else {
                 filtered.push(arg);
-                idx += 1;
+                rest = tail;
             }
         }
         Ok(filtered)

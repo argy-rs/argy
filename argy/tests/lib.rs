@@ -236,6 +236,58 @@ fn global_value_option_inline_after_subcommand() {
 }
 
 #[test]
+fn global_options_filter_handles_mixed_arguments_and_terminator() {
+    #[derive(FromArgs, PartialEq, Debug)]
+    /// Top-level command.
+    struct TopLevel {
+        /// whether to merge
+        #[argy(switch, global)]
+        merge: bool,
+
+        /// verbosity level
+        #[argy(option, global)]
+        verbose: Option<u32>,
+
+        /// command to execute
+        #[argy(subcommand)]
+        nested: MySubCommandEnum,
+    }
+
+    #[derive(FromArgs, PartialEq, Debug)]
+    #[argy(subcommand)]
+    enum MySubCommandEnum {
+        Atuin(Atuin),
+    }
+
+    #[derive(FromArgs, PartialEq, Debug)]
+    /// Import into atuin.
+    #[argy(subcommand, name = "atuin")]
+    struct Atuin {
+        #[argy(positional)]
+        names: Vec<String>,
+    }
+
+    // A global switch (no value consumed), a spaced global value option, plain
+    // positionals, and a `--` terminator all must advance the filter cursor so
+    // the loop terminates and leaves the remaining arguments intact.
+    let parsed = TopLevel::from_args(
+        &["cmd"],
+        &["atuin", "--merge", "one", "--verbose", "4", "two", "--", "--merge", "three"],
+    )
+    .expect("mixed global options");
+    assert_eq!(
+        parsed,
+        TopLevel {
+            merge: true,
+            verbose: Some(4),
+            nested: MySubCommandEnum::Atuin(Atuin {
+                names: vec!["one".into(), "two".into(), "--merge".into(), "three".into()],
+            }),
+        }
+    );
+}
+
+#[test]
 fn non_global_option_rejected_after_subcommand() {
     #[derive(FromArgs, PartialEq, Debug)]
     /// Top-level command.

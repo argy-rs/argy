@@ -161,3 +161,117 @@ impl ToTokens for Errors {
         tokens.extend(self.errors.borrow().iter().map(syn::Error::to_compile_error));
     }
 }
+
+#[cfg(test)]
+pub fn error_messages(errors: &Errors) -> Vec<String> {
+    errors.errors.borrow().iter().map(ToString::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_str;
+
+    fn messages(errors: &Errors) -> Vec<String> {
+        error_messages(errors)
+    }
+
+    #[test]
+    fn duplicate_attrs_reports_both_locations() {
+        let errors = Errors::default();
+        let first = syn::LitStr::new("a", Span::call_site());
+        let second = syn::LitStr::new("b", Span::call_site());
+        errors.duplicate_attrs("short", &first, &second);
+        assert_eq!(
+            messages(&errors),
+            vec!["Duplicate short attribute", "First short attribute here"]
+        );
+    }
+
+    #[test]
+    fn unexpected_literal_reports_found_kind() {
+        let cases = [
+            ("\"s\"", false, "Expected integer literal, found string literal"),
+            ("b\"b\"", false, "Expected integer literal, found bytestring literal"),
+            ("b'b'", false, "Expected integer literal, found byte literal"),
+            ("'c'", false, "Expected integer literal, found character literal"),
+            ("1", true, "Expected string literal, found integer literal"),
+            ("1.5", true, "Expected string literal, found float literal"),
+            ("true", true, "Expected string literal, found boolean literal"),
+        ];
+        for (src, expect_string, want) in cases {
+            let expr: syn::Expr = parse_str(src).unwrap();
+            let errors = Errors::default();
+            if expect_string {
+                assert!(errors.expect_lit_str(&expr).is_none());
+            } else {
+                assert!(errors.expect_lit_int(&expr).is_none());
+            }
+            assert_eq!(messages(&errors), vec![want.to_owned()], "case {src}");
+        }
+
+        let expr: syn::Expr = parse_str("x + 1").unwrap();
+        let errors = Errors::default();
+        assert!(errors.expect_lit_str(&expr).is_none());
+        assert_eq!(
+            messages(&errors),
+            vec!["Expected string literal, found non-literal expression."]
+        );
+
+        let expr = syn::Expr::Lit(syn::ExprLit {
+            attrs: Vec::new(),
+            lit: syn::Lit::Verbatim(proc_macro2::Literal::string("raw")),
+        });
+        let errors = Errors::default();
+        assert!(errors.expect_lit_str(&expr).is_none());
+        assert_eq!(
+            messages(&errors),
+            vec!["Expected string literal, found unknown (possibly extra-large integer) literal"]
+        );
+    }
+
+    #[test]
+    fn expect_helpers_return_matching_values() {
+        let errors = Errors::default();
+        let str_expr: syn::Expr = parse_str("\"ok\"").unwrap();
+        assert_eq!(errors.expect_lit_str(&str_expr).unwrap().value(), "ok");
+        let char_expr: syn::Expr = parse_str("'x'").unwrap();
+        assert_eq!(errors.expect_lit_char(&char_expr).unwrap().value(), 'x');
+        let int_expr: syn::Expr = parse_str("42").unwrap();
+        assert_eq!(errors.expect_lit_int(&int_expr).unwrap().base10_digits(), "42");
+        let word_meta: syn::Meta = parse_str("foo").unwrap();
+        assert!(errors.expect_meta_word(&word_meta).is_some());
+        let list_meta: syn::Meta = parse_str("foo(bar)").unwrap();
+        assert!(errors.expect_meta_list(&list_meta).is_some());
+        let nv_meta: syn::Meta = parse_str("foo = \"bar\"").unwrap();
+        assert!(errors.expect_meta_name_value(&nv_meta).is_some());
+        assert_eq!(messages(&errors), Vec::<String>::new());
+
+        let path: syn::Meta = parse_str("foo").unwrap();
+        assert!(errors.expect_meta_list(&path).is_none());
+        let list: syn::Meta = parse_str("foo(bar)").unwrap();
+        assert!(errors.expect_meta_name_value(&list).is_none());
+        let nv: syn::Meta = parse_str("foo = \"bar\"").unwrap();
+        assert!(errors.expect_meta_list(&nv).is_none());
+        assert_eq!(
+            messages(&errors),
+            vec![
+                "Expected list attribute, found path attribute".to_owned(),
+                "Expected name-value pair attribute, found list attribute".to_owned(),
+                "Expected list attribute, found name-value pair attribute".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn error_helpers_collect_messages() {
+        let errors = Errors::default();
+        let lit = syn::LitStr::new("x", Span::call_site());
+        errors.err(&lit, "first");
+        errors.err_span_tokens(lit, "second");
+        let pushed = errors.ok::<u8>(Err(syn::Error::new(Span::call_site(), "third")));
+        assert_eq!(pushed, None);
+        assert_eq!(errors.ok::<u8>(Ok(7)), Some(7));
+        assert_eq!(messages(&errors), vec!["first", "second", "third"]);
+    }
+}

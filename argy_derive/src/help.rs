@@ -470,3 +470,430 @@ pub fn flatten_help_fragment(errors: &Errors, fields: &[StructField<'_>]) -> Str
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        errors::Errors,
+        get_help_triggers,
+        parse_attrs::{Description, FieldAttrs},
+        StructField,
+    };
+    use proc_macro2::{TokenStream, TokenTree};
+    use quote::ToTokens;
+
+    fn parse_field(src: &str) -> syn::Field {
+        let input = format!("struct TestField {{ {src} }}");
+        let di: syn::DeriveInput = syn::parse_str(&input).unwrap();
+        let syn::Data::Struct(ds) = di.data else { panic!("not a struct") };
+        let syn::Fields::Named(named) = ds.fields else { panic!("not named fields") };
+        named.named.into_iter().next().unwrap()
+    }
+
+    fn build<'a>(errors: &Errors, fields: &'a [syn::Field]) -> Vec<StructField<'a>> {
+        fields
+            .iter()
+            .filter_map(|f| StructField::new(errors, f, FieldAttrs::parse(errors, f)))
+            .collect()
+    }
+
+    fn type_attrs(desc: &str) -> TypeAttrs {
+        TypeAttrs {
+            description: Some(Description {
+                explicit: true,
+                content: syn::LitStr::new(desc, Span::call_site()),
+            }),
+            ..TypeAttrs::default()
+        }
+    }
+
+    fn error_tokens(errors: &Errors) -> TokenStream {
+        let mut ts = TokenStream::new();
+        errors.to_tokens(&mut ts);
+        ts
+    }
+
+    fn find_usage_lit(ts: &TokenStream) -> Option<String> {
+        fn walk(ts: &TokenStream, out: &mut Vec<String>) {
+            for tt in ts.clone() {
+                match tt {
+                    TokenTree::Literal(lit) => {
+                        if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                            out.push(s.value());
+                        }
+                    }
+                    TokenTree::Group(group) => walk(&group.stream(), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut lits = Vec::new();
+        walk(ts, &mut lits);
+        lits.into_iter().find(|s| s.starts_with("Usage: "))
+    }
+
+    #[test]
+    fn indent_for_adds_indent_and_padding() {
+        assert_eq!(indent_for(5), 9);
+        assert_eq!(indent_for(0), 4);
+    }
+
+    #[test]
+    fn lits_section_renders_only_non_empty_lists() {
+        let mut out = String::new();
+        lits_section(&mut out, "Examples:", &[]);
+        assert_eq!(out, "");
+
+        let lits = [
+            syn::LitStr::new("first", Span::call_site()),
+            syn::LitStr::new("two\nlines", Span::call_site()),
+        ];
+        lits_section(&mut out, "Examples:", &lits);
+        assert_eq!(out, "\n\nExamples:\n  first\n  two\n  lines");
+    }
+
+    #[test]
+    fn positional_usage_covers_required_optional_greedy_and_last() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: String"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional)] b: Option<String>"#),
+            parse_field(r#"#[doc = "c"] #[argy(positional, greedy, required)] c: Vec<String>"#),
+            parse_field(r#"#[doc = "d"] #[argy(positional, last)] d: Vec<String>"#),
+        ];
+        let fields = build(&errors, &raw);
+        assert!(error_tokens(&errors).is_empty());
+
+        let mut required = String::new();
+        positional_usage(&mut required, &fields[0]);
+        assert_eq!(required, "<a>");
+
+        let mut optional = String::new();
+        positional_usage(&mut optional, &fields[1]);
+        assert_eq!(optional, "[<b>]");
+
+        let mut greedy_required = String::new();
+        positional_usage(&mut greedy_required, &fields[2]);
+        assert_eq!(greedy_required, "c...");
+
+        let mut last = String::new();
+        positional_usage(&mut last, &fields[3]);
+        assert_eq!(last, "[-- <d...>]");
+
+        // A greedy positional with repeating optionality but no `required`
+        // flag is optional.
+        let raw_opt_greedy =
+            [parse_field(r#"#[doc = "g"] #[argy(positional, greedy)] g: Vec<String>"#)];
+        let opt_greedy = build(&errors, &raw_opt_greedy);
+        let mut out = String::new();
+        positional_usage(&mut out, &opt_greedy[0]);
+        assert_eq!(out, "[g...]");
+    }
+
+    #[test]
+    fn option_usage_covers_required_optional_switch_and_value_forms() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "req"] #[argy(option, short = 'r')] req: String"#),
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+            parse_field(r#"#[doc = "osw"] #[argy(switch)] osw: Option<bool>"#),
+            parse_field(
+                r#"#[doc = "ov"] #[argy(option, optional_value, default_missing_value = "d")] ov: Option<String>"#,
+            ),
+            parse_field(
+                r#"#[doc = "rep"] #[argy(option, value_delimiter = ',')] rep: Vec<String>"#,
+            ),
+        ];
+        let fields = build(&errors, &raw);
+        assert!(error_tokens(&errors).is_empty());
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[0]);
+        assert_eq!(out, "-r <req>");
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[1]);
+        assert_eq!(out, "[--opt <opt>]");
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[2]);
+        assert_eq!(out, "[--sw]");
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[3]);
+        assert_eq!(out, "[--osw[=<bool>]]");
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[4]);
+        assert_eq!(out, "[--ov[=ov]]");
+
+        let mut out = String::new();
+        option_usage(&mut out, &fields[5]);
+        assert_eq!(out, "[--rep <rep...>]");
+    }
+
+    #[test]
+    fn require_description_trims_explicit_and_reports_missing() {
+        let errors = Errors::default();
+        let desc = Some(Description {
+            explicit: true,
+            content: syn::LitStr::new("  padded  ", Span::call_site()),
+        });
+        assert_eq!(require_description(&errors, Span::call_site(), &desc, "type"), "padded");
+        assert!(error_tokens(&errors).is_empty());
+
+        let errors = Errors::default();
+        assert_eq!(require_description(&errors, Span::call_site(), &None, "field"), "");
+        let tokens = error_tokens(&errors).to_string();
+        assert!(tokens.contains("field with no description"), "tokens: {}", tokens);
+    }
+
+    #[test]
+    fn description_formatters_render_name_and_description() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "pos desc"] #[argy(positional)] arg: String"#),
+            parse_field(r#"#[doc = "force desc"] #[argy(option, short = 'f')] force: bool"#),
+        ];
+        let fields = build(&errors, &raw);
+        assert!(error_tokens(&errors).is_empty());
+
+        let mut out = String::new();
+        positional_description(&mut out, &fields[0], 8);
+        assert_eq!(out, "\n  arg   pos desc");
+
+        let mut out = String::new();
+        positional_description_format(&mut out, "x", "d", 6);
+        assert_eq!(out, "\n  x   d");
+
+        let mut out = String::new();
+        option_description(&errors, &mut out, &fields[1], 16);
+        assert_eq!(out, "\n  -f, --force   force desc");
+
+        let mut out = String::new();
+        option_description_format(&mut out, None, "--long", "desc", 10);
+        assert_eq!(out, "\n  --long  desc");
+    }
+
+    #[test]
+    fn option_name_combines_short_and_long() {
+        assert_eq!(option_name(Some('f'), "--force"), "-f, --force");
+        assert_eq!(option_name(None, "--force"), "--force");
+    }
+
+    #[test]
+    fn help_renders_usage_sections_and_skips_hidden_fields() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "the name"] #[argy(positional)] name: String"#),
+            parse_field(
+                r#"#[doc = "force it"] #[argy(option, short = 'f')] force: Option<String>"#,
+            ),
+            parse_field(
+                r#"#[doc = "hidden opt"] #[argy(option, hidden_help)] secret: Option<String>"#,
+            ),
+            parse_field(
+                r#"#[doc = "hidden pos"] #[argy(positional, hidden_help)] hidden: Option<String>"#,
+            ),
+        ];
+        let fields = build(&errors, &raw);
+        assert!(error_tokens(&errors).is_empty());
+        let ta = type_attrs("Help description");
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &fields,
+            &[],
+            None,
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).expect("usage literal");
+        assert_eq!(
+            lit,
+            "Usage: {command_name} [-f <force>] [--] <name>\n\nHelp description{metadata}\n\nPositional Arguments:\n  name  the name\n\nOptions:\n  -f, --force   force it\n  --help, help  display usage information\n"
+        );
+        let all = ts.to_string();
+        assert!(!all.contains("hidden opt"), "hidden option leaked: {}", all);
+        assert!(!all.contains("secret"), "hidden option leaked: {}", all);
+    }
+
+    #[test]
+    fn help_renders_greedy_and_last_positionals_and_usage_markers() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: String"#),
+            parse_field(r#"#[doc = "g"] #[argy(positional, greedy)] g: Vec<String>"#),
+            parse_field(
+                r#"#[doc = "hg"] #[argy(positional, greedy, hidden_help)] hg: Vec<String>"#,
+            ),
+        ];
+        let fields = build(&errors, &raw);
+        let ta = type_attrs("Greedy");
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &fields,
+            &[],
+            None,
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        assert!(
+            lit.starts_with("Usage: {command_name} [--] <a> [g...]"),
+            "unexpected usage: {}",
+            lit
+        );
+
+        let raw_last =
+            [parse_field(r#"#[doc = "items"] #[argy(positional, last)] items: Vec<String>"#)];
+        let last = build(&errors, &raw_last);
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &last,
+            &[],
+            None,
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        assert_eq!(
+            lit,
+            "Usage: {command_name} [-- <items...>]\n\nGreedy{metadata}\n\nPositional Arguments:\n  items  items\n\nOptions:\n  --help, help  display usage information\n"
+        );
+    }
+
+    #[test]
+    fn help_filters_to_usage_marked_fields_when_any_marked() {
+        let errors = Errors::default();
+        let raw = [
+            parse_field(r#"#[doc = "only positional"] #[argy(positional, usage)] p: String"#),
+            parse_field(r#"#[doc = "omitted positional"] #[argy(positional)] q: String"#),
+            parse_field(r#"#[doc = "only option"] #[argy(option, usage)] a: Option<String>"#),
+            parse_field(r#"#[doc = "omitted option"] #[argy(option)] b: Option<String>"#),
+        ];
+        let fields = build(&errors, &raw);
+        let ta = type_attrs("Usage attrs");
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &fields,
+            &[],
+            None,
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        let usage = lit.split("\n\n").next().unwrap();
+        assert!(usage.contains(" <p>"), "usage missing p: {}", lit);
+        assert!(usage.contains("--a"), "usage missing a: {}", lit);
+        assert!(!usage.contains(" <q>"), "usage leaked q: {}", lit);
+        assert!(!usage.contains("--b <"), "usage leaked b: {}", lit);
+        // Descriptions still list all fields; only the usage line is filtered.
+        assert!(lit.contains("only positional"));
+        assert!(lit.contains("omitted positional"));
+        assert!(lit.contains("only option"));
+        assert!(lit.contains("omitted option"));
+    }
+
+    #[test]
+    fn help_renders_required_and_optional_subcommands_and_commands_section() {
+        let errors = Errors::default();
+        let raw_req = [parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#)];
+        let req = build(&errors, &raw_req);
+        let ta = type_attrs("Sub");
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &req,
+            &[],
+            Some(&req[0]),
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        assert_eq!(
+            lit,
+            "Usage: {command_name} <command> [<args>]\n\nSub{metadata}\n\nOptions:\n  --help, help  display usage information\n\nCommands:{subcommands}\n"
+        );
+        assert!(ts.to_string().contains("print_subcommands"));
+
+        let raw_opt = [parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Option<Sub>"#)];
+        let opt = build(&errors, &raw_opt);
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &opt,
+            &[],
+            Some(&opt[0]),
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        assert!(
+            lit.starts_with("Usage: {command_name} [<command>] [<args>]\n\n"),
+            "usage: {}",
+            lit
+        );
+    }
+
+    #[test]
+    fn help_renders_examples_notes_and_error_codes() {
+        let errors = Errors::default();
+        let ta = TypeAttrs {
+            description: Some(Description {
+                explicit: true,
+                content: syn::LitStr::new("Meta", Span::call_site()),
+            }),
+            examples: vec![syn::LitStr::new("cmd foo", Span::call_site())],
+            notes: vec![syn::LitStr::new("note one", Span::call_site())],
+            error_codes: vec![(
+                syn::LitInt::new("2", Span::call_site()),
+                syn::LitStr::new("bad usage", Span::call_site()),
+            )],
+            ..TypeAttrs::default()
+        };
+        let ts = help(
+            &errors,
+            syn::Ident::new("__cmd_name", Span::call_site()),
+            &ta,
+            &[],
+            &[],
+            None,
+            &get_help_triggers(&ta),
+        );
+        let lit = find_usage_lit(&ts).unwrap();
+        assert_eq!(
+            lit,
+            "Usage: {command_name}\n\nMeta{metadata}\n\nOptions:\n  --help, help  display usage information\n\nExamples:\n  cmd foo\n\nNotes:\n  note one\n\nError codes:\n  2 bad usage\n"
+        );
+    }
+
+    #[test]
+    fn flatten_help_fragment_handles_visible_and_hidden_fields_and_empties() {
+        let errors = Errors::default();
+        let empty = build(&errors, &[]);
+        assert_eq!(flatten_help_fragment(&errors, &empty), "");
+
+        let raw = [
+            parse_field(r#"#[doc = "visible pos"] #[argy(positional)] p: String"#),
+            parse_field(
+                r#"#[doc = "hidden pos"] #[argy(positional, hidden_help)] hp: Option<String>"#,
+            ),
+            parse_field(
+                r#"#[doc = "visible opt"] #[argy(option, short = 'v')] opt: Option<String>"#,
+            ),
+            parse_field(
+                r#"#[doc = "hidden opt"] #[argy(option, hidden_help)] hopt: Option<String>"#,
+            ),
+        ];
+        let fields = build(&errors, &raw);
+        let frag = flatten_help_fragment(&errors, &fields);
+        assert_eq!(frag, "\n  -v, --opt  visible opt\n  p  visible pos");
+        assert!(!frag.contains("hidden"));
+    }
+}

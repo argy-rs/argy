@@ -763,7 +763,7 @@ impl TypeAttrs {
     // get the list of arguments that trigger printing of the help message as a vector of strings (help_arguments("-h", "--help", "help"))
     fn parse_help_triggers(m: &syn::MetaList, errors: &Errors, this: &mut Self) {
         let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-        match parser.parse(m.tokens.clone().into()) {
+        match parser.parse2(m.tokens.clone()) {
             Ok(args) => {
                 let mut triggers = Vec::new();
                 for arg in args {
@@ -781,7 +781,7 @@ impl TypeAttrs {
     // get the list of arguments that trigger printing of the crate name and version as a vector of strings
     fn parse_version_triggers(m: &syn::MetaList, errors: &Errors, this: &mut Self) {
         let parser = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
-        match parser.parse(m.tokens.clone().into()) {
+        match parser.parse2(m.tokens.clone()) {
             Ok(args) => {
                 let mut triggers = Vec::new();
                 for arg in args {
@@ -1234,4 +1234,456 @@ fn err_unused_enum_attr(errors: &Errors, location: &impl syn::spanned::Spanned) 
             "and should only contain the #[argy(subcommand)] attribute.",
         ),
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::needless_raw_string_hashes)]
+mod tests {
+    use super::*;
+    use crate::errors::error_messages;
+    use quote::ToTokens;
+
+    fn parse_field(src: &str) -> syn::Field {
+        let input = format!("struct TestField {{ {src} }}");
+        let di: syn::DeriveInput = syn::parse_str(&input).unwrap();
+        let syn::Data::Struct(ds) = di.data else { panic!("not a struct") };
+        let syn::Fields::Named(named) = ds.fields else { panic!("not named fields") };
+        named.named.into_iter().next().unwrap()
+    }
+
+    fn field_attrs(src: &str) -> (FieldAttrs, Vec<String>) {
+        let field = parse_field(src);
+        let errors = Errors::default();
+        let attrs = FieldAttrs::parse(&errors, &field);
+        (attrs, error_messages(&errors))
+    }
+
+    fn parse_derive(src: &str) -> syn::DeriveInput {
+        syn::parse_str(src).unwrap()
+    }
+
+    fn type_attrs(src: &str) -> (TypeAttrs, Vec<String>) {
+        let di = parse_derive(src);
+        let errors = Errors::default();
+        let attrs = TypeAttrs::parse(&errors, &di);
+        (attrs, error_messages(&errors))
+    }
+
+    fn variants(src: &str) -> Vec<syn::Variant> {
+        let di = parse_derive(src);
+        let syn::Data::Enum(de) = di.data else { panic!("not an enum") };
+        de.variants.into_iter().collect()
+    }
+
+    fn has_error(msgs: &[String], needle: &str) {
+        assert!(
+            msgs.iter().any(|m| m.contains(needle)),
+            "missing error containing {:?}; got {:?}",
+            needle,
+            msgs
+        );
+    }
+
+    #[test]
+    fn field_attr_parsing_populates_every_field() {
+        let (attrs, msgs) = field_attrs(
+            r#"#[doc = "doc desc"] #[argy(option, default = "42", description = "explicit desc", env = "MY_ENV", from_str_fn(parse_it), long = "custom", short = 'c', arg_name = "val", alias = "alias-one", conflicts_with = "other", requires = "required-one", value_delimiter = ',')] field: Option<u32>"#,
+        );
+        assert_eq!(msgs, Vec::<String>::new());
+        let ft = attrs.field_type.unwrap();
+        assert!(ft.kind == FieldKind::Option);
+        assert_eq!(ft.ident.to_string(), "option");
+        assert_eq!(attrs.default.unwrap().value(), "42");
+        let desc = attrs.description.unwrap();
+        assert!(desc.explicit);
+        assert_eq!(desc.content.value(), "explicit desc");
+        assert_eq!(attrs.env.unwrap().value(), "MY_ENV");
+        assert_eq!(attrs.from_str_fn.unwrap().to_token_stream().to_string(), "parse_it");
+        assert_eq!(attrs.long.unwrap().value(), "custom");
+        assert_eq!(attrs.short.unwrap().value(), 'c');
+        assert_eq!(attrs.arg_name.unwrap().value(), "val");
+        assert_eq!(attrs.aliases.len(), 1);
+        assert_eq!(attrs.aliases[0].value(), "alias-one");
+        assert_eq!(attrs.conflicts_with.len(), 1);
+        assert_eq!(attrs.conflicts_with[0].value(), "other");
+        assert_eq!(attrs.requires.len(), 1);
+        assert_eq!(attrs.requires[0].value(), "required-one");
+        assert_eq!(attrs.value_delimiter.unwrap().value(), ',');
+    }
+
+    #[test]
+    fn doc_attributes_join_and_keep_explicit_description() {
+        let (attrs, msgs) =
+            field_attrs(r#"#[doc = "hello"] #[doc = " world"] #[argy(option)] x: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let desc = attrs.description.unwrap();
+        assert!(!desc.explicit);
+        assert_eq!(desc.content.value(), "hello world");
+
+        let (attrs, msgs) = field_attrs(
+            r#"#[argy(option, description = "explicit")] #[doc = "ignored"] x: Option<String>"#,
+        );
+        assert_eq!(msgs, Vec::<String>::new());
+        let desc = attrs.description.unwrap();
+        assert!(desc.explicit);
+        assert_eq!(desc.content.value(), "explicit");
+    }
+
+    #[test]
+    fn duplicate_explicit_description_reports_error() {
+        let (_, msgs) = field_attrs(
+            r#"#[argy(option, description = "first", description = "second")] x: Option<String>"#,
+        );
+        has_error(&msgs, "Duplicate description attribute");
+        has_error(&msgs, "First description attribute here");
+    }
+
+    #[test]
+    fn optional_value_and_default_missing_value_validation() {
+        let (_, msgs) = field_attrs(r#"#[argy(option)] x: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(
+            r#"#[argy(option, optional_value, default_missing_value = "d")] x: Option<String>"#,
+        );
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, optional_value)] x: Option<String>"#);
+        has_error(&msgs, "`optional_value` requires a `default_missing_value`");
+
+        let (_, msgs) =
+            field_attrs(r#"#[argy(option, default_missing_value = "d")] x: Option<String>"#);
+        has_error(&msgs, "`default_missing_value` requires `optional_value`");
+
+        let (_, msgs) =
+            field_attrs(r#"#[argy(switch, optional_value, default_missing_value = "d")] sw: bool"#);
+        has_error(&msgs, "`optional_value` may only be specified on `#[argy(option)]`");
+    }
+
+    #[test]
+    fn alias_validation_for_options_and_other_kinds() {
+        let (_, msgs) = field_attrs(r#"#[argy(option, alias = "alias-one")] x: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, alias = "Bad")] x: Option<String>"#);
+        has_error(&msgs, "Long names may only contain lowercase letters, digits, and dashes");
+
+        let (_, msgs) = field_attrs(r#"#[argy(positional, alias = "alias-one")] p: String"#);
+        has_error(&msgs, "`alias` may only be specified on `#[argy(option)]`");
+    }
+
+    #[test]
+    fn greedy_and_last_validation() {
+        let (_, msgs) = field_attrs(r#"#[argy(positional, greedy)] g: Vec<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, greedy)] g: Option<String>"#);
+        has_error(&msgs, "`greedy` may only be specified on `#[argy(positional)]`");
+
+        let (_, msgs) = field_attrs(r#"#[argy(positional, last)] l: Vec<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, last)] l: Option<String>"#);
+        has_error(&msgs, "`last` may only be specified on `#[argy(positional)]`");
+    }
+
+    #[test]
+    fn required_validation_requires_greedy_positional() {
+        let (_, msgs) = field_attrs(r#"#[argy(positional, greedy, required)] r: Vec<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, required)] r: Option<String>"#);
+        has_error(&msgs, "`required` may only be specified on `#[argy(positional, greedy)]`");
+
+        let (_, msgs) = field_attrs(r#"#[argy(positional, required)] r: String"#);
+        has_error(&msgs, "`required` may only be specified on `#[argy(positional, greedy)]`");
+    }
+
+    #[test]
+    fn flatten_validation_reports_combinations() {
+        let (attrs, msgs) = field_attrs(r#"#[argy(flatten)] nested: Nested"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert!(attrs.flatten);
+
+        let (_, msgs) = field_attrs(
+            r#"#[argy(flatten, option, alias = "a", conflicts_with = "c", requires = "r")] f: Nested"#,
+        );
+        assert!(msgs.len() == 1, "unexpected errors: {:?}", msgs);
+        assert!(msgs[0].contains("a field kind (`option`/`switch`/`subcommand`/`positional`)"));
+        assert!(msgs[0].contains("`alias`"));
+        assert!(msgs[0].contains("`conflicts_with`"));
+        assert!(msgs[0].contains("`requires`"));
+    }
+
+    #[test]
+    fn global_conflicts_requires_env_and_delimiter_validation() {
+        let (_, msgs) = field_attrs(r#"#[argy(option, global)] g: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = field_attrs(r#"#[argy(positional, global)] g: String"#);
+        has_error(
+            &msgs,
+            "`global` may only be specified on `#[argy(option)]` or `#[argy(switch)]`",
+        );
+
+        let (_, msgs) =
+            field_attrs(r#"#[argy(option, conflicts_with = "other")] c: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = field_attrs(r#"#[argy(positional, conflicts_with = "other")] c: String"#);
+        has_error(&msgs, "`conflicts_with` may only be specified on `#[argy(option)]`");
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, requires = "other")] r: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = field_attrs(r#"#[argy(positional, requires = "other")] r: String"#);
+        has_error(&msgs, "`requires` may only be specified on `#[argy(option)]`");
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, value_delimiter = ',')] v: Vec<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = field_attrs(r#"#[argy(switch, value_delimiter = ',')] v: bool"#);
+        has_error(&msgs, "`value_delimiter` may only be specified on `#[argy(option)]` fields");
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, env = "FOO")] e: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = field_attrs(r#"#[argy(positional, env = "FOO")] e: String"#);
+        has_error(&msgs, "`env` may only be specified on `#[argy(option)]`");
+    }
+
+    #[test]
+    fn short_names_must_be_ascii_and_unique() {
+        let (attrs, msgs) = field_attrs(r#"#[argy(option, short = 'x')] x: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(attrs.short.unwrap().value(), 'x');
+
+        let (_, msgs) = field_attrs(r#"#[argy(option, short = 'é')] x: Option<String>"#);
+        has_error(&msgs, "Short names must be ASCII");
+
+        let (_, msgs) =
+            field_attrs(r#"#[argy(option, short = 'a', short = 'b')] x: Option<String>"#);
+        has_error(&msgs, "Duplicate short attribute");
+    }
+
+    #[test]
+    fn requires_supports_scalar_and_list_forms() {
+        let (attrs, msgs) =
+            field_attrs(r#"#[argy(option, requires = ["a", "b"])] r: Option<String>"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(attrs.requires.len(), 2);
+        assert_eq!(attrs.requires[0].value(), "a");
+        assert_eq!(attrs.requires[1].value(), "b");
+
+        let (attrs, msgs) = field_attrs(r#"#[argy(option, requires = [1])] r: Option<String>"#);
+        assert!(attrs.requires.is_empty());
+        has_error(&msgs, "`requires` list entries must be string literals naming options");
+    }
+
+    #[test]
+    fn long_name_rules() {
+        for valid in ["a", "abc", "a-b", "a1", "9"] {
+            let errors = Errors::default();
+            check_long_name(&errors, &syn::LitStr::new(valid, Span::call_site()), valid);
+            assert_eq!(error_messages(&errors), Vec::<String>::new(), "valid name {valid}");
+        }
+        for (invalid, needle) in [
+            ("é", "Long names must be ASCII"),
+            ("Bad", "Long names may only contain lowercase letters, digits, and dashes"),
+            ("a_b", "Long names may only contain lowercase letters, digits, and dashes"),
+        ] {
+            let errors = Errors::default();
+            check_long_name(&errors, &syn::LitStr::new(invalid, Span::call_site()), invalid);
+            has_error(&error_messages(&errors), needle);
+        }
+    }
+
+    #[test]
+    fn attribute_predicates_and_meta_parsing() {
+        let field = parse_field(r#"#[doc = "d"] #[argy(option)] x: Option<String>"#);
+        let doc_attr = &field.attrs[0];
+        let argy_attr = &field.attrs[1];
+        assert!(is_doc_attr(doc_attr));
+        assert!(!is_doc_attr(argy_attr));
+        assert!(is_argy_attr(argy_attr));
+        assert!(!is_argy_attr(doc_attr));
+        assert!(is_matching_attr("doc", doc_attr));
+        assert!(!is_matching_attr("argy", doc_attr));
+        assert!(is_matching_attr("argy", argy_attr));
+        assert!(has_argy_attrs(&field.attrs));
+        assert!(!has_argy_attrs(&field.attrs[..1]));
+        assert!(!has_argy_attrs(&[]));
+
+        let field_multi = parse_field(r#"#[argy::foo] __x: u8"#);
+        assert!(!is_matching_attr("argy", &field_multi.attrs[0]));
+
+        let errors = Errors::default();
+        let metas: Vec<_> =
+            argy_attr_to_meta_list(&errors, argy_attr).unwrap().into_iter().collect();
+        assert_eq!(metas.len(), 1);
+        assert!(metas[0].path().is_ident("option"));
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let none = argy_attr_to_meta_list(&errors, doc_attr);
+        assert!(none.is_none());
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let bare = parse_field(r#"#[argy] __x: u8"#);
+        let errors = Errors::default();
+        assert!(argy_attr_to_meta_list(&errors, &bare.attrs[0]).is_none());
+        has_error(&error_messages(&errors), "Expected list attribute, found path attribute");
+    }
+
+    #[test]
+    fn unescape_doc_handles_punctuation_braces_and_literal_backslashes() {
+        assert_eq!(unescape_doc("plain"), "plain");
+        assert_eq!(unescape_doc(r"a\*b"), "a*b");
+        assert_eq!(unescape_doc(r"a\nb"), r"a\nb");
+        assert_eq!(unescape_doc(r"a{b}"), "a{{b}}");
+        assert_eq!(unescape_doc(r"a}b"), "a}}b");
+        assert_eq!(unescape_doc(r"a\"), r"a\");
+    }
+
+    #[test]
+    fn type_attr_parsing_populates_every_field() {
+        let (attrs, msgs) = type_attrs(
+            r#"#[argy(subcommand, repository, homepage, author, name = "custom-name", short = 'c', description = "explicit type", example = "ex1", note = "note1", error_code(2, "bad usage"), help_triggers("h1", "h2"), version_triggers("v1", "v2"), usage = "custom usage", alias = "alias1", hidden)] enum Cmd {}"#,
+        );
+        assert_eq!(msgs, Vec::<String>::new());
+        assert!(attrs.is_subcommand.is_some());
+        assert!(attrs.repository.is_some());
+        assert!(attrs.homepage.is_some());
+        assert!(attrs.author.is_some());
+        assert_eq!(attrs.name.unwrap().value(), "custom-name");
+        assert_eq!(attrs.short.unwrap().value(), 'c');
+        let desc = attrs.description.unwrap();
+        assert!(desc.explicit);
+        assert_eq!(desc.content.value(), "explicit type");
+        assert_eq!(attrs.examples.len(), 1);
+        assert_eq!(attrs.examples[0].value(), "ex1");
+        assert_eq!(attrs.notes.len(), 1);
+        assert_eq!(attrs.notes[0].value(), "note1");
+        assert_eq!(attrs.error_codes.len(), 1);
+        assert_eq!(attrs.error_codes[0].0.base10_digits(), "2");
+        assert_eq!(attrs.error_codes[0].1.value(), "bad usage");
+        let ht = attrs.help_triggers.unwrap();
+        assert_eq!(ht.iter().map(syn::LitStr::value).collect::<Vec<_>>(), vec!["h1", "h2"]);
+        let vt = attrs.version_triggers.unwrap();
+        assert_eq!(vt.iter().map(syn::LitStr::value).collect::<Vec<_>>(), vec!["v1", "v2"]);
+        assert_eq!(attrs.usage.unwrap().value(), "custom usage");
+        assert_eq!(attrs.aliases.len(), 1);
+        assert_eq!(attrs.aliases[0].value(), "alias1");
+        assert!(attrs.hidden);
+    }
+
+    #[test]
+    fn type_name_validation_and_short_ascii() {
+        let (_, msgs) = type_attrs(r#"#[argy(name = "ok")] struct Cmd;"#);
+        assert_eq!(msgs, Vec::<String>::new());
+        let (_, msgs) = type_attrs(r#"#[argy(name = "help")] struct Cmd;"#);
+        has_error(&msgs, "Custom `help` commands are not supported.");
+        let (_, msgs) = type_attrs(r#"#[argy(short = 'é')] struct Cmd;"#);
+        has_error(&msgs, "Short names must be ASCII");
+    }
+
+    #[test]
+    fn error_code_range_and_duplicate_checks() {
+        let (_, msgs) = type_attrs(r#"#[argy(error_code(2147483647, "max"))] struct Cmd;"#);
+        assert_eq!(msgs, Vec::<String>::new());
+
+        let (_, msgs) = type_attrs(r#"#[argy(error_code(2147483648, "over"))] struct Cmd;"#);
+        assert!(msgs.len() == 1, "unexpected errors: {:?}", msgs);
+        assert!(msgs[0].contains("Error code out of range for `i32`"));
+
+        let (_, msgs) =
+            type_attrs(r#"#[argy(error_code(2, "first"), error_code(2, "second"))] struct Cmd;"#);
+        assert!(msgs.len() == 2, "unexpected errors: {:?}", msgs);
+        assert!(msgs[0].contains("Duplicate error code 2"));
+        assert!(msgs[1].contains("Error code 2 previously defined here"));
+    }
+
+    #[test]
+    fn variant_attrs_parse_dynamic_and_reject_other_attrs() {
+        let vs = variants(
+            r#"enum E { #[argy(dynamic)] Dyn(D), #[argy(name = "bad")] Bad(B), V(#[argy(option)] String) }"#,
+        );
+        let errors = Errors::default();
+        let dyn_attrs = VariantAttrs::parse(&errors, &vs[0]);
+        assert!(dyn_attrs.is_dynamic.is_some());
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let errors = Errors::default();
+        let bad_attrs = VariantAttrs::parse(&errors, &vs[1]);
+        assert!(bad_attrs.is_dynamic.is_none());
+        has_error(&error_messages(&errors), "Invalid variant-level `argy` attribute");
+
+        let errors = Errors::default();
+        let field_attrs = VariantAttrs::parse(&errors, &vs[2]);
+        assert!(field_attrs.is_dynamic.is_none());
+        has_error(
+            &error_messages(&errors),
+            "Unused `argy` attribute on `#![derive(FromArgs)]` enum",
+        );
+    }
+
+    #[test]
+    fn choice_variant_attrs_parse_name_alias_and_reject_other() {
+        let vs = variants(
+            r#"enum E { #[argy(name = "custom", alias = "a1")] Good, #[argy(bogus)] Bad }"#,
+        );
+        let errors = Errors::default();
+        let good = ChoiceVariantAttrs::parse(&errors, &vs[0]);
+        assert_eq!(good.name_override.unwrap().value(), "custom");
+        assert_eq!(good.aliases.len(), 1);
+        assert_eq!(good.aliases[0].value(), "a1");
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let errors = Errors::default();
+        let bad = ChoiceVariantAttrs::parse(&errors, &vs[1]);
+        assert!(bad.name_override.is_none());
+        assert!(bad.aliases.is_empty());
+        has_error(&error_messages(&errors), "Invalid variant-level `argy` attribute");
+    }
+
+    #[test]
+    fn value_case_separator_and_from_str() {
+        assert_eq!(ValueCase::Kebab.separator(), "-");
+        assert_eq!(ValueCase::Snake.separator(), "_");
+        assert_eq!(ValueCase::from_str("kebab_case"), Some(ValueCase::Kebab));
+        assert_eq!(ValueCase::from_str("snake_case"), Some(ValueCase::Snake));
+        assert_eq!(ValueCase::from_str("other"), None);
+    }
+
+    #[test]
+    fn parse_value_enum_rename_all_handles_values_and_default() {
+        let snake = parse_derive(r#"#[argy(rename_all = "snake_case")] enum E { FooBar }"#);
+        let errors = Errors::default();
+        assert_eq!(parse_value_enum_rename_all(&errors, &snake), ValueCase::Snake);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let kebab = parse_derive(r#"#[argy(rename_all = "kebab_case")] enum E { FooBar }"#);
+        let errors = Errors::default();
+        assert_eq!(parse_value_enum_rename_all(&errors, &kebab), ValueCase::Kebab);
+
+        let default = parse_derive(r#"enum E { FooBar }"#);
+        let errors = Errors::default();
+        assert_eq!(parse_value_enum_rename_all(&errors, &default), ValueCase::Kebab);
+
+        let invalid = parse_derive(r#"#[argy(rename_all = "bad")] enum E { FooBar }"#);
+        let errors = Errors::default();
+        assert_eq!(parse_value_enum_rename_all(&errors, &invalid), ValueCase::Kebab);
+        has_error(
+            &error_messages(&errors),
+            "`rename_all` must be one of `snake_case` or `kebab_case`",
+        );
+    }
+
+    #[test]
+    fn check_enum_type_attrs_reports_unused_attributes() {
+        let errors = Errors::default();
+        let ta = TypeAttrs {
+            is_subcommand: Some(syn::Ident::new("subcommand", Span::call_site())),
+            repository: Some(syn::Ident::new("repository", Span::call_site())),
+            ..TypeAttrs::default()
+        };
+        check_enum_type_attrs(&errors, &ta, Span::call_site());
+        let msgs = error_messages(&errors);
+        assert!(msgs.len() == 1, "unexpected errors: {:?}", msgs);
+        assert!(msgs[0].contains("Unused `argy` attribute on `#![derive(FromArgs)]` enum"));
+    }
 }

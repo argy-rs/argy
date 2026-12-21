@@ -2620,3 +2620,958 @@ fn pascal_to_snake_case(camel: &str) -> String {
 fn pascal_to_case(camel: &str, sep: &str) -> String {
     pascal_to_snake_case(camel).replace('_', sep)
 }
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::{
+        errors::{error_messages, Errors},
+        parse_attrs::{Description, FieldAttrs},
+    };
+    use proc_macro2::{TokenStream, TokenTree};
+    use quote::ToTokens;
+
+    fn parse_field(src: &str) -> syn::Field {
+        let input = format!("struct TestField {{ {src} }}");
+        let di: syn::DeriveInput = syn::parse_str(&input).unwrap();
+        let syn::Data::Struct(ds) = di.data else { panic!("not a struct") };
+        let syn::Fields::Named(named) = ds.fields else { panic!("not named fields") };
+        named.named.into_iter().next().unwrap()
+    }
+
+    fn parse_derive(src: &str) -> syn::DeriveInput {
+        syn::parse_str(src).unwrap()
+    }
+
+    fn parse_type(src: &str) -> syn::Type {
+        syn::parse_str(src).unwrap()
+    }
+
+    fn build_fields<'a>(errors: &Errors, raw: &'a [syn::Field]) -> Vec<StructField<'a>> {
+        raw.iter()
+            .filter_map(|f| StructField::new(errors, f, FieldAttrs::parse(errors, f)))
+            .collect()
+    }
+
+    fn ta(desc: &str) -> TypeAttrs {
+        TypeAttrs {
+            description: Some(Description {
+                explicit: true,
+                content: syn::LitStr::new(desc, Span::call_site()),
+            }),
+            ..TypeAttrs::default()
+        }
+    }
+
+    fn compact(ts: &TokenStream) -> String {
+        ts.to_string().chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    fn find_str_lit(ts: &TokenStream, prefix: &str) -> Option<String> {
+        fn walk(ts: &TokenStream, out: &mut Vec<String>) {
+            for tt in ts.clone() {
+                match tt {
+                    TokenTree::Literal(lit) => {
+                        if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                            out.push(s.value());
+                        }
+                    }
+                    TokenTree::Group(group) => walk(&group.stream(), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut lits = Vec::new();
+        walk(ts, &mut lits);
+        lits.into_iter().find(|s| s.starts_with(prefix))
+    }
+
+    #[test]
+    fn optionality_eq_and_is_required() {
+        assert!(!(Optionality::None == Optionality::None));
+        assert!(Optionality::Optional == Optionality::Optional);
+        assert!(Optionality::Repeating == Optionality::Repeating);
+        assert!(Optionality::Optional != Optionality::None);
+        assert!(Optionality::Optional != Optionality::Repeating);
+        assert!(
+            !(Optionality::Defaulted(TokenStream::new())
+                == Optionality::Defaulted(TokenStream::new()))
+        );
+
+        assert!(Optionality::None.is_required());
+        assert!(!Optionality::Optional.is_required());
+        assert!(!Optionality::Repeating.is_required());
+        assert!(!Optionality::Defaulted(TokenStream::new()).is_required());
+        assert!(!Optionality::DefaultedRepeating(TokenStream::new()).is_required());
+    }
+
+    #[test]
+    fn positional_arg_name_trims_underscores_and_uses_override() {
+        let raw = [
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] _hello_world_: String"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional, arg_name = "custom")] x: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        assert_eq!(fields[0].positional_arg_name(), "hello_world");
+        assert_eq!(fields[1].positional_arg_name(), "custom");
+    }
+
+    #[test]
+    fn impl_entrypoints_generate_code_and_report_errors() {
+        let di = parse_derive(
+            r#"/// Cmd
+struct Cmd {
+    #[doc = "an option"]
+    #[argy(option)]
+    opt: Option<String>,
+    #[doc = "a positional"]
+    #[argy(positional)]
+    pos: String,
+}"#,
+        );
+        let ts = impl_from_args(&di);
+        let s = compact(&ts);
+        assert!(s.contains("argy::FromArgsforCmd"), "{}", s);
+        assert!(s.contains("fnfrom_args"), "{}", s);
+        assert!(s.contains("fnredact_arg_values"), "{}", s);
+        assert!(s.contains("argy::TopLevelCommandforCmd"), "{}", s);
+        assert!(s.contains("argy::FlattenFromArgsforCmd"), "{}", s);
+
+        let enum_di = parse_derive(
+            r"#[argy(subcommand)]
+enum E {
+    One(One),
+}",
+        );
+        let ts = impl_from_args(&enum_di);
+        let s = compact(&ts);
+        assert!(s.contains("argy::SubCommandsforE"), "{}", s);
+        assert!(ts.to_string().contains("no subcommand name"));
+
+        let union_di = parse_derive("union U { a: u32 }");
+        let ts = impl_from_args(&union_di);
+        assert!(ts.to_string().contains("cannot be applied to unions"));
+
+        let choice_di = parse_derive("enum Choice { Only }");
+        let ts = impl_from_arg_value(&choice_di);
+        let s = compact(&ts);
+        assert!(s.contains("argy::FromArgValueforChoice"), "{}", s);
+        assert_eq!(find_str_lit(&ts, "expected ").unwrap(), r#"expected "only""#);
+
+        let not_enum = parse_derive("struct S;");
+        let ts = impl_from_arg_value(&not_enum);
+        assert!(ts.to_string().contains("can only be applied to `enum`s"));
+
+        let with_attr = parse_derive(r#"#[argy(name = "x")] enum E { A }"#);
+        let ts = impl_from_arg_value(&with_attr);
+        assert!(ts.to_string().contains("do not support `#[argy(...)]` attributes"));
+    }
+
+    #[test]
+    fn value_enum_generates_names_and_error_list() {
+        let di = parse_derive(
+            r#"#[argy(rename_all = "snake_case")] enum Mode { FooBar, BazQux, Quux }"#,
+        );
+        let ts = impl_value_enum(&di);
+        let s = compact(&ts);
+        assert!(s.contains("argy::ValueEnumforMode"), "{}", s);
+        assert_eq!(
+            find_str_lit(&ts, "expected ").unwrap(),
+            r#"expected "foo_bar", "baz_qux" or "quux""#
+        );
+
+        let single = parse_derive("enum Single { Only }");
+        let ts = impl_value_enum(&single);
+        assert_eq!(find_str_lit(&ts, "expected ").unwrap(), r#"expected "only""#);
+
+        let not_enum = parse_derive("struct S;");
+        let ts = impl_value_enum(&not_enum);
+        assert!(ts.to_string().contains("can only be applied to `enum`s"));
+    }
+
+    #[test]
+    fn help_and_version_triggers_and_version_func() {
+        let default = TypeAttrs::default();
+        assert_eq!(get_help_triggers(&default), vec!["--help", "help"]);
+        assert_eq!(get_parse_help_triggers(&default), vec!["--help", "help", "-h"]);
+        assert_eq!(get_version_triggers(&default), vec!["--version", "-V"]);
+
+        let explicit = TypeAttrs {
+            help_triggers: Some(vec![
+                syn::LitStr::new("  h1  ", Span::call_site()),
+                syn::LitStr::new("", Span::call_site()),
+                syn::LitStr::new("h2", Span::call_site()),
+            ]),
+            version_triggers: Some(vec![
+                syn::LitStr::new("  v1  ", Span::call_site()),
+                syn::LitStr::new("", Span::call_site()),
+                syn::LitStr::new("v2", Span::call_site()),
+            ]),
+            ..TypeAttrs::default()
+        };
+        assert_eq!(get_help_triggers(&explicit), vec!["h1", "h2"]);
+        assert_eq!(get_parse_help_triggers(&explicit), vec!["h1", "h2"]);
+        assert_eq!(get_version_triggers(&explicit), vec!["v1", "v2"]);
+
+        let top = version_func(&TypeAttrs::default());
+        let top_s = compact(&top);
+        assert!(top_s.contains("CARGO_PKG_NAME"), "{}", top_s);
+        assert!(top_s.contains("CARGO_PKG_VERSION"), "{}", top_s);
+        assert!(!top_s.contains("__cmd_name"), "{}", top_s);
+
+        let sub = TypeAttrs {
+            is_subcommand: Some(syn::Ident::new("subcommand", Span::call_site())),
+            ..TypeAttrs::default()
+        };
+        let sub_ts = version_func(&sub);
+        let sub_compact = compact(&sub_ts);
+        assert!(sub_compact.contains("__cmd_name"), "{}", sub_compact);
+        assert!(sub_compact.contains("push_str"), "{}", sub_compact);
+        assert!(sub_compact.contains("'-'"), "{}", sub_compact);
+    }
+
+    #[test]
+    fn top_or_sub_command_impls() {
+        let errors = Errors::default();
+        let name = syn::Ident::new("Cmd", Span::call_site());
+        let generics = syn::Generics::default();
+        let top = top_or_sub_cmd_impl(&errors, &name, &TypeAttrs::default(), &generics);
+        assert!(compact(&top).contains("argy::TopLevelCommandforCmd"));
+
+        let mut sub_ta = ta("Sub description");
+        sub_ta.is_subcommand = Some(syn::Ident::new("subcommand", Span::call_site()));
+        sub_ta.name = Some(syn::LitStr::new("custom", Span::call_site()));
+        sub_ta.short = Some(syn::LitChar::new('c', Span::call_site()));
+        sub_ta.aliases = vec![syn::LitStr::new("alias-one", Span::call_site())];
+        sub_ta.hidden = true;
+        let sub = top_or_sub_cmd_impl(&errors, &name, &sub_ta, &generics);
+        let s = compact(&sub);
+        assert!(s.contains("argy::SubCommandforCmd"), "{}", s);
+        assert!(s.contains(r#"name:"custom""#), "{}", s);
+        assert!(s.contains(r"short:&'c'"), "{}", s);
+        assert!(s.contains(r#"aliases:&["alias-one",]"#), "{}", s);
+        assert!(s.contains("hidden:true"), "{}", s);
+    }
+
+    #[test]
+    fn struct_from_args_codegen_covers_basic_fields() {
+        let raw = [
+            parse_field(r#"#[doc = "req pos"] #[argy(positional)] pos: String"#),
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(
+                r#"#[doc = "ov"] #[argy(option, optional_value, default_missing_value = "d")] ov: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("fnfrom_args"), "{}", s);
+        assert!(s.contains(r#"name:"pos""#), "{}", s);
+        assert!(s.contains("last_is_repeating:false"), "{}", s);
+        assert!(s.contains("last_is_greedy:false"), "{}", s);
+        assert!(s.contains("ParseStructOption::OptionalValue"), "{}", s);
+        assert!(s.contains(r#"missing_value:"d""#), "{}", s);
+        assert!(s.contains("ParseStructOption::Value"), "{}", s);
+        assert!(s.contains("ParseStructOption::Flag"), "{}", s);
+    }
+
+    #[test]
+    fn struct_from_args_codegen_covers_repeating_and_greedy_positionals() {
+        let raw_rep = [parse_field(r#"#[doc = "items"] #[argy(positional)] items: Vec<String>"#)];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_rep);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("last_is_repeating:true"), "{}", s);
+        assert!(s.contains("last_is_greedy:false"), "{}", s);
+
+        let raw_greedy =
+            [parse_field(r#"#[doc = "items"] #[argy(positional, greedy)] items: Vec<String>"#)];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_greedy);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("last_is_repeating:true"), "{}", s);
+        assert!(s.contains("last_is_greedy:true"), "{}", s);
+    }
+
+    #[test]
+    fn struct_from_args_codegen_covers_subcommand() {
+        let raw = [
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("ParseStructSubCommand"), "{}", s);
+        assert!(s.contains("sub=Some(<Subasargy::FromArgs>::from_args"), "{}", s);
+    }
+
+    fn flatten_fields_for<'a>(
+        errors: &Errors,
+        raw: &'a [syn::Field],
+    ) -> (Vec<StructField<'a>>, Vec<StructField<'a>>) {
+        let all = build_fields(errors, raw);
+        let (flatten, regular): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|f| f.kind == FieldKind::Flatten);
+        (regular, flatten)
+    }
+
+    #[test]
+    fn flatten_from_args_codegen_covers_fields_and_subcommand() {
+        let raw = [
+            parse_field(r#"#[doc = "flat"] #[argy(flatten)] flat: Flat"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: Vec<String>"#),
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(
+                r#"#[doc = "ov"] #[argy(option, optional_value, default_missing_value = "d")] ov: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+        ];
+        let errors = Errors::default();
+        let (fields, flatten) = flatten_fields_for(&errors, &raw);
+        assert_eq!(flatten.len(), 1);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &flatten);
+        let s = compact(&ts);
+        assert!(s.contains("fnfrom_args"), "{}", s);
+        assert!(s.contains(r#"name:"pos""#), "{}", s);
+        assert!(s.contains("__last_is_repeating=true"), "{}", s);
+        assert!(s.contains("__last_is_greedy=false"), "{}", s);
+        assert!(s.contains("ParseStructOption::OptionalValue"), "{}", s);
+        assert!(s.contains(r#"missing_value:"d""#), "{}", s);
+        assert!(s.contains("ParseStructOption::Value"), "{}", s);
+        assert!(s.contains("ParseStructOption::Flag"), "{}", s);
+        assert!(s.contains("sub=Some(<Subasargy::FromArgs>::from_args"), "{}", s);
+    }
+
+    #[test]
+    fn flatten_from_args_codegen_marks_greedy_positional() {
+        let raw = [
+            parse_field(r#"#[doc = "flat"] #[argy(flatten)] flat: Flat"#),
+            parse_field(r#"#[doc = "items"] #[argy(positional, greedy)] items: Vec<String>"#),
+        ];
+        let errors = Errors::default();
+        let (fields, flatten) = flatten_fields_for(&errors, &raw);
+        let ts = impl_from_args_struct_from_args(&errors, &ta("Cmd"), &fields, &flatten);
+        let s = compact(&ts);
+        assert!(s.contains("__last_is_repeating=true"), "{}", s);
+        assert!(s.contains("__last_is_greedy=true"), "{}", s);
+    }
+
+    #[test]
+    fn top_level_flatten_struct_uses_flatten_codegen() {
+        let di = parse_derive(
+            r#"/// Cmd
+struct Cmd {
+    #[doc = "flat"]
+    #[argy(flatten)]
+    flat: Flat,
+    #[doc = "opt"]
+    #[argy(option)]
+    opt: Option<String>,
+}"#,
+        );
+        let ts = impl_from_args(&di);
+        let s = compact(&ts);
+        assert!(s.contains("FlattenContribution"), "{}", s);
+        assert!(s.contains("flatten_contribution"), "{}", s);
+        assert!(s.contains("ParseStructOption::Value"), "{}", s);
+    }
+
+    #[test]
+    fn redact_arg_values_codegen_covers_fields_and_subcommand() {
+        let raw = [
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(
+                r#"#[doc = "ov"] #[argy(option, optional_value, default_missing_value = "d")] ov: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: Vec<String>"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let ts = impl_from_args_struct_redact_arg_values(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("fnredact_arg_values"), "{}", s);
+        assert!(s.contains("__redacted"), "{}", s);
+        assert!(s.contains(r#"name:"pos""#), "{}", s);
+        assert!(s.contains("last_is_repeating:true"), "{}", s);
+        assert!(s.contains("last_is_greedy:false"), "{}", s);
+        assert!(s.contains("ParseStructOption::OptionalValue"), "{}", s);
+        assert!(s.contains(r#"missing_value:"d""#), "{}", s);
+        assert!(s.contains("ParseStructOption::Value"), "{}", s);
+        assert!(s.contains("ParseStructOption::Flag"), "{}", s);
+        assert!(s.contains("sub=Some(<Subasargy::FromArgs>::redact_arg_values"), "{}", s);
+
+        let raw_greedy =
+            [parse_field(r#"#[doc = "items"] #[argy(positional, greedy)] items: Vec<String>"#)];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_greedy);
+        let ts = impl_from_args_struct_redact_arg_values(&errors, &ta("Cmd"), &fields, &[]);
+        let s = compact(&ts);
+        assert!(s.contains("last_is_repeating:true"), "{}", s);
+        assert!(s.contains("last_is_greedy:true"), "{}", s);
+    }
+
+    #[test]
+    fn flatten_contribution_codegen_covers_all_field_kinds() {
+        let raw = [
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(
+                r#"#[doc = "ov"] #[argy(option, optional_value, default_missing_value = "d")] ov: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: Vec<String>"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let ts = impl_flatten_contribution(
+            &errors,
+            &syn::Ident::new("Cmd", Span::call_site()),
+            &syn::Generics::default(),
+            &syn::Visibility::Inherited,
+            &fields,
+            &[],
+        );
+        let s = compact(&ts);
+        assert!(s.contains("FlattenContribution"), "{}", s);
+        assert!(s.contains("ParseStructOption::OptionalValue"), "{}", s);
+        assert!(s.contains(r#"missing_value:"d""#), "{}", s);
+        assert!(s.contains("ParseStructOption::Value"), "{}", s);
+        assert!(s.contains("ParseStructOption::Flag"), "{}", s);
+        assert!(s.contains(r#"name:"pos""#), "{}", s);
+        assert!(s.contains("*last_is_repeating=true"), "{}", s);
+        assert!(s.contains("ParseStructSubCommand"), "{}", s);
+        assert!(s.contains("<Subasargy::FromArgs>::from_args"), "{}", s);
+    }
+
+    #[test]
+    fn positional_validators_catch_invalid_ordering_and_last() {
+        let raw_ok = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: String"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional)] b: Option<String>"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_ok);
+        ensure_only_last_positional_is_optional(&errors, &fields);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let raw_bad = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: Option<String>"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional)] b: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_bad);
+        ensure_only_last_positional_is_optional(&errors, &fields);
+        let msgs = error_messages(&errors);
+        has_message(
+            &msgs,
+            "Only the last positional argument may be `Option`, `Vec`, or defaulted.",
+        );
+        has_message(&msgs, "Later positional argument declared here.");
+
+        let raw_plain = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: String"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional)] b: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_plain);
+        ensure_last_positional_valid(&errors, &fields);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let raw_last_ok = [
+            parse_field(r#"#[doc = "a"] #[argy(positional)] a: String"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional, last)] b: Vec<String>"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_last_ok);
+        ensure_last_positional_valid(&errors, &fields);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+
+        let raw_last_final_nonrep =
+            [parse_field(r#"#[doc = "b"] #[argy(positional, last)] b: String"#)];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_last_final_nonrep);
+        ensure_last_positional_valid(&errors, &fields);
+        has_message(
+            &error_messages(&errors),
+            "`last` may only be specified on a repeating (`Vec`) positional argument.",
+        );
+
+        let raw_last_mid = [
+            parse_field(r#"#[doc = "a"] #[argy(positional, last)] a: Vec<String>"#),
+            parse_field(r#"#[doc = "b"] #[argy(positional)] b: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_last_mid);
+        ensure_last_positional_valid(&errors, &fields);
+        has_message(
+            &error_messages(&errors),
+            "`last` may only be specified on the last positional argument.",
+        );
+    }
+
+    #[test]
+    fn unique_names_validator_reports_duplicate_short_and_long() {
+        let raw = [
+            parse_field(r#"#[doc = "a"] #[argy(option, short = 'x')] a: Option<String>"#),
+            parse_field(r#"#[doc = "b"] #[argy(option, short = 'x')] b: Option<String>"#),
+            parse_field(r#"#[doc = "c"] #[argy(option, long = "dup")] c: Option<String>"#),
+            parse_field(r#"#[doc = "d"] #[argy(option, long = "dup")] d: Option<String>"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        ensure_unique_names(&errors, &fields);
+        let msgs = error_messages(&errors);
+        has_message(&msgs, r#"The short name of "-x" was already used here."#);
+        has_message(&msgs, r#"The long name of "--dup" was already used here."#);
+        has_message(&msgs, "Later usage here.");
+
+        let raw_ok = [
+            parse_field(r#"#[doc = "a"] #[argy(option, short = 'x')] a: Option<String>"#),
+            parse_field(r#"#[doc = "b"] #[argy(option, short = 'y')] b: Option<String>"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw_ok);
+        ensure_unique_names(&errors, &fields);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+    }
+
+    #[test]
+    fn local_storage_declare_and_unwrap_helpers() {
+        let raw = [
+            parse_field(r#"#[doc = "opt"] #[argy(option)] opt: Option<String>"#),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+
+        let init: Vec<_> = declare_local_storage_for_from_args_fields(&fields).collect();
+        assert_eq!(init.len(), fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            let s = compact(&init[i]);
+            assert!(!s.is_empty(), "empty init for {}", field.name);
+            assert!(s.contains(&format!("{}", field.name)), "missing {} in {}", field.name, s);
+        }
+        assert!(compact(&init[0]).contains("ParseValueSlotTy"));
+        assert!(compact(&init[1]).contains("Flag::default"));
+        assert!(compact(&init[2]).contains("=None"));
+        assert!(compact(&init[3]).contains("ParseValueSlotTy"));
+
+        let unwrap: Vec<_> = unwrap_from_args_fields(&fields).collect();
+        assert_eq!(unwrap.len(), fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            let s = compact(&unwrap[i]);
+            assert!(!s.is_empty(), "empty unwrap for {}", field.name);
+            assert!(s.contains(&format!("{}", field.name)), "missing {} in {}", field.name, s);
+        }
+        assert!(compact(&unwrap[0]).contains(".slot"));
+        assert!(compact(&unwrap[2]).contains(".unwrap()"));
+
+        let redact_init: Vec<_> = declare_local_storage_for_redacted_fields(&fields).collect();
+        assert_eq!(redact_init.len(), fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            let s = compact(&redact_init[i]);
+            assert!(!s.is_empty(), "empty redact init for {}", field.name);
+            assert!(s.contains(&format!("{}", field.name)), "missing {} in {}", field.name, s);
+        }
+        assert!(compact(&redact_init[1]).contains("RedactFlag"));
+        assert!(compact(&redact_init[0]).contains("ParseValueSlotTy"));
+        assert!(compact(&redact_init[2]).contains("Option<std::vec::Vec<String>>"));
+
+        let unwrap_redact: Vec<_> = unwrap_redacted_fields(&fields).collect();
+        assert_eq!(unwrap_redact.len(), fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            let s = compact(&unwrap_redact[i]);
+            assert!(!s.is_empty(), "empty redact unwrap for {}", field.name);
+            assert!(s.contains(&format!("{}", field.name)), "missing {} in {}", field.name, s);
+        }
+        assert!(compact(&unwrap_redact[0]).contains("__redacted.push"));
+        assert!(compact(&unwrap_redact[2]).contains("__redacted.extend"));
+    }
+
+    #[test]
+    fn env_fill_fields_uses_option_slot_indices() {
+        let raw = [
+            parse_field(r#"#[doc = "a"] #[argy(option, env = "A_ENV")] a: Option<String>"#),
+            parse_field(r#"#[doc = "b"] #[argy(option)] b: Option<String>"#),
+            parse_field(r#"#[doc = "c"] #[argy(switch, env = "C_ENV")] c: bool"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let out = env_fill_fields(&fields);
+        assert_eq!(out.len(), 2);
+        let first = compact(&out[0]);
+        let second = compact(&out[1]);
+        assert!(first.contains(r#"env::var("A_ENV")"#), "{}", first);
+        assert!(first.contains("__seen[0usize]"), "{}", first);
+        assert!(second.contains(r#"env::var("C_ENV")"#), "{}", second);
+        assert!(second.contains("__seen[2usize]"), "{}", second);
+    }
+
+    #[test]
+    fn output_table_entry_helpers() {
+        let raw = [
+            parse_field(
+                r#"#[doc = "force"] #[argy(option, short = 'f', alias = "alias-one")] force: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "plain"] #[argy(option)] plain: Option<String>"#),
+            parse_field(
+                r#"#[doc = "verbose"] #[argy(option, global, short = 'g', alias = "verb")] verbose: Option<String>"#,
+            ),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: String"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+
+        let contrib = flag_str_to_output_table_map_entries_for_contribution(&fields[0]);
+        let cs = compact(&contrib);
+        assert!(cs.contains(r#"arg_to_slot.push(("-f",__slot));"#), "{}", cs);
+        assert!(cs.contains(r#"arg_to_slot.push(("--force",__slot));"#), "{}", cs);
+        assert!(cs.contains(r#"arg_to_slot.push(("--alias-one",__slot));"#), "{}", cs);
+
+        let entries: Vec<String> =
+            flag_str_to_output_table_map_entries(&fields).iter().map(compact).collect();
+        assert_eq!(
+            entries,
+            vec![
+                r#"("-f",0usize)"#.to_owned(),
+                r#"("--force",0usize)"#.to_owned(),
+                r#"("--alias-one",0usize)"#.to_owned(),
+                r#"("--plain",1usize)"#.to_owned(),
+                r#"("-g",2usize)"#.to_owned(),
+                r#"("--verbose",2usize)"#.to_owned(),
+                r#"("--verb",2usize)"#.to_owned(),
+            ]
+        );
+
+        let globals: Vec<String> = global_options_entries(&fields).iter().map(compact).collect();
+        assert_eq!(
+            globals,
+            vec![r#""--verbose""#.to_owned(), r#""-g""#.to_owned(), r#""--verb""#.to_owned(),]
+        );
+    }
+
+    fn option_fields(srcs: &[&str]) -> (Errors, Vec<syn::Field>) {
+        let raw: Vec<syn::Field> = srcs.iter().map(|s| parse_field(s)).collect();
+        (Errors::default(), raw)
+    }
+
+    type EntryList = Vec<(usize, String, usize, String)>;
+
+    fn conflicts_for(srcs: &[&str]) -> (EntryList, Vec<String>) {
+        let (errors, raw) = option_fields(srcs);
+        let fields = build_fields(&errors, &raw);
+        let pairs = conflicts_entries(&errors, &fields);
+        (pairs, error_messages(&errors))
+    }
+
+    #[test]
+    fn conflicts_entries_covers_dedup_ordering_and_errors() {
+        let (pairs, msgs) = conflicts_for(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "b", conflicts_with = "c")] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option)] b: Option<String>"#,
+            r#"#[doc = "c"] #[argy(option)] c: Option<String>"#,
+        ]);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(
+            pairs,
+            vec![
+                (0, "--a".to_owned(), 1, "--b".to_owned()),
+                (0, "--a".to_owned(), 2, "--c".to_owned()),
+            ]
+        );
+
+        let (pairs, msgs) = conflicts_for(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "c")] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option, conflicts_with = "a")] b: Option<String>"#,
+            r#"#[doc = "c"] #[argy(option)] c: Option<String>"#,
+        ]);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(
+            pairs,
+            vec![
+                (0, "--a".to_owned(), 2, "--c".to_owned()),
+                (1, "--b".to_owned(), 0, "--a".to_owned()),
+            ]
+        );
+
+        let (pairs, msgs) = conflicts_for(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "b")] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option, conflicts_with = "a")] b: Option<String>"#,
+        ]);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(pairs, vec![(0, "--a".to_owned(), 1, "--b".to_owned())]);
+
+        let (pairs, msgs) = conflicts_for(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "c")] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option, conflicts_with = "c")] b: Option<String>"#,
+            r#"#[doc = "c"] #[argy(option)] c: Option<String>"#,
+        ]);
+        assert_eq!(msgs, Vec::<String>::new());
+        assert_eq!(
+            pairs,
+            vec![
+                (0, "--a".to_owned(), 2, "--c".to_owned()),
+                (1, "--b".to_owned(), 2, "--c".to_owned()),
+            ]
+        );
+
+        let (pairs, msgs) = conflicts_for(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "a")] a: Option<String>"#,
+        ]);
+        assert_eq!(pairs.len(), 0);
+        has_message(&msgs, "`conflicts_with` references unknown option `a`");
+
+        let (errors, raw) = option_fields(&[
+            r#"#[doc = "a"] #[argy(option, conflicts_with = "b")] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option)] b: Option<String>"#,
+        ]);
+        let fields = build_fields(&errors, &raw);
+        let tokens = conflicts_entries_tokens(&fields, &errors);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(compact(&tokens[0]), r#"(0usize,"--a",1usize,"--b")"#);
+    }
+
+    #[test]
+    fn requires_entries_and_check_tokens() {
+        let (errors, raw) = option_fields(&[
+            r#"#[doc = "a"] #[argy(option)] a: Option<String>"#,
+            r#"#[doc = "b"] #[argy(option, requires = "a")] b: Option<String>"#,
+        ]);
+        let fields = build_fields(&errors, &raw);
+        let pairs = requires_entries(&errors, &fields);
+        assert_eq!(error_messages(&errors), Vec::<String>::new());
+        assert_eq!(pairs, vec![(1, "--b".to_owned(), 0, "--a".to_owned())]);
+
+        let tokens = requires_check_tokens(
+            &fields,
+            &errors,
+            &syn::Ident::new("__missing_requirements", Span::call_site()),
+        );
+        assert_eq!(tokens.len(), 1);
+        let ts = compact(&tokens[0]);
+        assert!(
+            ts.contains(
+                r#"if__seen[1]&&!__seen[0]{__missing_requirements.missing_option("--a");}"#
+            ),
+            "{}",
+            ts
+        );
+
+        let (errors, raw) =
+            option_fields(&[r#"#[doc = "a"] #[argy(option, requires = "a")] a: Option<String>"#]);
+        let fields = build_fields(&errors, &raw);
+        let pairs = requires_entries(&errors, &fields);
+        assert_eq!(pairs.len(), 0);
+        has_message(&error_messages(&errors), "`requires` references unknown option `a`");
+
+        let (errors, raw) = option_fields(&[
+            r#"#[doc = "a"] #[argy(option, requires = "missing")] a: Option<String>"#,
+        ]);
+        let fields = build_fields(&errors, &raw);
+        let pairs = requires_entries(&errors, &fields);
+        assert_eq!(pairs.len(), 0);
+        has_message(&error_messages(&errors), "`requires` references unknown option `missing`");
+    }
+
+    #[test]
+    fn append_missing_requirements_covers_required_and_greedy_fields() {
+        let raw = [
+            parse_field(r#"#[doc = "req"] #[argy(option)] req: String"#),
+            parse_field(r#"#[doc = "pos"] #[argy(positional)] pos: String"#),
+            parse_field(
+                r#"#[doc = "greq"] #[argy(positional, greedy, required)] greq: Vec<String>"#,
+            ),
+            parse_field(r#"#[doc = "gstr"] #[argy(positional, greedy)] gstr: String"#),
+            parse_field(r#"#[doc = "optpos"] #[argy(positional)] optpos: Option<String>"#),
+            parse_field(r#"#[doc = "gopt"] #[argy(positional, greedy)] gopt: Vec<String>"#),
+            parse_field(r#"#[doc = "sub"] #[argy(subcommand)] sub: Sub"#),
+            parse_field(r#"#[doc = "sw"] #[argy(switch)] sw: bool"#),
+        ];
+        let errors = Errors::default();
+        let fields = build_fields(&errors, &raw);
+        let tokens: Vec<_> = append_missing_requirements(
+            &syn::Ident::new("__missing_requirements", Span::call_site()),
+            &fields,
+        )
+        .collect();
+        assert_eq!(tokens.len(), 5);
+        let all = tokens.iter().map(compact).collect::<Vec<_>>().join("\n");
+        assert!(
+            all.contains(r#"ifreq.slot.is_none(){__missing_requirements.missing_option("--req")}"#),
+            "{}",
+            all
+        );
+        assert!(
+            all.contains(
+                r#"ifpos.slot.is_none(){__missing_requirements.missing_positional_arg("pos")}"#
+            ),
+            "{}",
+            all
+        );
+        assert!(
+            all.contains(
+                r#"ifgreq.slot.is_empty(){__missing_requirements.missing_positional_arg("greq")}"#
+            ),
+            "{}",
+            all
+        );
+        assert!(
+            all.contains(
+                r#"ifgstr.slot.is_none(){__missing_requirements.missing_positional_arg("gstr")}"#
+            ),
+            "{}",
+            all
+        );
+        assert!(all.contains("missing_subcommands"), "{}", all);
+        assert!(!all.contains("optpos"), "{}", all);
+        assert!(!all.contains("gopt"), "{}", all);
+        assert!(!all.contains("sw"), "{}", all);
+    }
+
+    #[test]
+    fn type_helpers_classify_switches_option_bool_and_wrappers() {
+        let valid_switches = [
+            "bool",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "u128",
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "i128",
+            "Option<bool>",
+        ];
+        for src in valid_switches {
+            let errors = Errors::default();
+            assert!(ty_expect_switch(&errors, &parse_type(src)), "valid switch {}", src);
+            assert_eq!(error_messages(&errors), Vec::<String>::new());
+        }
+        let invalid_switches = [
+            "String",
+            "Option<String>",
+            "Option<u32>",
+            "Vec<bool>",
+            "my::bool",
+            "Option",
+            "<T>::Option<bool>",
+            "<T as X>::Option<bool>",
+        ];
+        for src in invalid_switches {
+            let errors = Errors::default();
+            assert!(!ty_expect_switch(&errors, &parse_type(src)), "invalid switch {}", src);
+            has_message(
+                &error_messages(&errors),
+                "switches must be of type `bool`, `Option<bool>`, or integer type",
+            );
+        }
+
+        assert!(ty_is_option_bool(&parse_type("Option<bool>")));
+        for src in [
+            "bool",
+            "Option<u32>",
+            "Option<Vec<bool>>",
+            "Option",
+            "std::option::Option<bool>",
+            "<T>::Option<bool>",
+            "<T as X>::Option<bool>",
+        ] {
+            assert!(!ty_is_option_bool(&parse_type(src)), "expected false for {}", src);
+        }
+
+        let option_wrapped = parse_type("Option<u32>");
+        assert_eq!(
+            ty_inner(&["Option"], &option_wrapped).map(|t| t.to_token_stream().to_string()),
+            Some("u32".to_owned())
+        );
+        let vec_wrapped = parse_type("std::vec::Vec<u8>");
+        assert_eq!(
+            ty_inner(&["Vec"], &vec_wrapped).map(|t| t.to_token_stream().to_string()),
+            Some("u8".to_owned())
+        );
+        assert!(ty_inner(&["Option", "Vec"], &parse_type("Foo<u8>")).is_none());
+        assert!(ty_inner(&["Option"], &parse_type("Option")).is_none());
+        assert!(ty_inner(&[], &parse_type("Option<u8>")).is_none());
+        assert!(ty_inner(&["Option"], &parse_type("<T as X>::Option<u8>")).is_none());
+        assert!(ty_inner(&["Vec"], &parse_type("Option<u8>")).is_none());
+    }
+
+    #[test]
+    fn enum_helpers_error_literals_and_pascal_conversion() {
+        let di = parse_derive(
+            r"enum E {
+    V(Sub),
+    Named { x: u8 },
+    Unit,
+    Multi(A, B),
+}",
+        );
+        let syn::Data::Enum(de) = di.data else { panic!("not enum") };
+        let errs = Errors::default();
+        assert_eq!(
+            enum_only_single_field_unnamed_variants(&errs, &de.variants[0].fields)
+                .map(|t| t.to_token_stream().to_string()),
+            Some("Sub".to_owned())
+        );
+        assert_eq!(error_messages(&errs), Vec::<String>::new());
+
+        let errs = Errors::default();
+        assert!(enum_only_single_field_unnamed_variants(&errs, &de.variants[1].fields).is_none());
+        has_message(&error_messages(&errs), "do not support variants with named fields.");
+
+        let errs = Errors::default();
+        assert!(enum_only_single_field_unnamed_variants(&errs, &de.variants[2].fields).is_none());
+        has_message(&error_messages(&errs), "does not support `enum`s with no variants.");
+
+        let errs = Errors::default();
+        assert!(enum_only_single_field_unnamed_variants(&errs, &de.variants[3].fields).is_none());
+        has_message(&error_messages(&errs), "must only contain one field.");
+
+        let three = parse_derive("enum Choice { Alpha, Beta, Gamma }");
+        let ts = impl_from_arg_value(&three);
+        assert_eq!(
+            find_str_lit(&ts, "expected ").unwrap(),
+            r#"expected "alpha", "beta" or "gamma""#
+        );
+
+        let fieldless = parse_derive("enum Choice { A }");
+        let ts = impl_from_arg_value(&fieldless);
+        assert!(!ts.to_string().contains("do not support variants with associated data."));
+
+        let tuple_variant = parse_derive("enum Choice { V(u8) }");
+        let ts = impl_from_arg_value(&tuple_variant);
+        assert!(ts.to_string().contains("do not support variants with associated data."));
+
+        assert_eq!(pascal_to_snake_case("FooBar"), "foo_bar");
+        assert_eq!(pascal_to_snake_case("Foo"), "foo");
+        assert_eq!(pascal_to_snake_case("fooBar"), "foo_bar");
+        assert_eq!(pascal_to_snake_case(""), "");
+        assert_eq!(pascal_to_case("FooBar", "-"), "foo-bar");
+        assert_eq!(pascal_to_case("FooBar", "_"), "foo_bar");
+        assert_eq!(pascal_to_case("", "-"), "");
+    }
+
+    fn has_message(msgs: &[String], needle: &str) {
+        assert!(
+            msgs.iter().any(|m| m.contains(needle)),
+            "missing message containing {:?}; got {:?}",
+            needle,
+            msgs
+        );
+    }
+}
